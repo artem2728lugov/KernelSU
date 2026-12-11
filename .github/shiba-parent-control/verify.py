@@ -83,8 +83,12 @@ def parse_boot_image(path: Path) -> dict:
     footer = data[-64:]
     avb_footer = None
     if footer[:4] == b"AVBf":
-        version_major, version_minor = struct.unpack_from("<II", footer, 4)
-        image_size, vbmeta_offset, vbmeta_size = struct.unpack_from("<QQQ", footer, 12)
+        # AVB structures use big-endian fields.
+        version_major, version_minor = struct.unpack_from(">II", footer, 4)
+        image_size, vbmeta_offset, vbmeta_size = struct.unpack_from(">QQQ", footer, 12)
+        blob = b""
+        if 0 <= vbmeta_offset <= len(data) and 0 <= vbmeta_size:
+            blob = data[vbmeta_offset : vbmeta_offset + vbmeta_size]
         avb_footer = {
             "present": True,
             "version_major": version_major,
@@ -92,6 +96,8 @@ def parse_boot_image(path: Path) -> dict:
             "original_image_size": image_size,
             "vbmeta_offset": vbmeta_offset,
             "vbmeta_size": vbmeta_size,
+            "vbmeta_blob_size": len(blob),
+            "vbmeta_blob_sha256": sha256_bytes(blob),
             "resigned_by_this_run": False,
         }
     else:
@@ -296,9 +302,28 @@ def main() -> int:
             "patched init_boot ramdisk is larger than the factory ramdisk", checks)
 
     if patched_init["avb_footer"]["present"]:
+        require(
+            factory_init["avb_footer"]["present"],
+            "both factory and patched init_boot carry an AVB footer", checks
+        )
+        require(
+            factory_init["avb_footer"]["vbmeta_blob_sha256"]
+            == patched_init["avb_footer"]["vbmeta_blob_sha256"],
+            "patched init_boot keeps the factory AVB vbmeta blob unchanged", checks,
+        )
+        require(
+            patched_init["avb_footer"]["original_image_size"]
+            > factory_init["avb_footer"]["original_image_size"],
+            "patched init_boot AVB footer points past the larger ramdisk", checks,
+        )
         warnings.append(
-            "AVB footer bytes are present but the image is not re-signed; "
-            "the lab bootloader is unlocked and the image is for static packaging only."
+            "AVB footer is present (version "
+            f"{patched_init['avb_footer']['version_major']}."
+            f"{patched_init['avb_footer']['version_minor']}), but the vbmeta blob "
+            "is byte-identical to the factory blob while the image size changed. "
+            "The signature therefore does not cover the patched ramdisk; no AVB key "
+            "was used or uploaded. The lab bootloader is unlocked and the image is "
+            "for static packaging only."
         )
     else:
         warnings.append(
@@ -420,6 +445,13 @@ def main() -> int:
         f"  init.real: {patched_entries['init.real']['size']} bytes, SHA-256 {patched_entries['init.real']['sha256']}",
         f"  kernelsu.ko: {patched_entries['kernelsu.ko']['size']} bytes, SHA-256 {patched_entries['kernelsu.ko']['sha256']}",
         f"  ksu_config: {patched_entries['ksu_config']['data'].decode('ascii')}",
+        f"  AVB footer: version {patched_init['avb_footer'].get('version_major')}."
+        f"{patched_init['avb_footer'].get('version_minor')}, "
+        f"original_image_size {patched_init['avb_footer'].get('original_image_size')}, "
+        f"vbmeta_offset {patched_init['avb_footer'].get('vbmeta_offset')}, "
+        f"vbmeta_size {patched_init['avb_footer'].get('vbmeta_size')}",
+        f"  AVB vbmeta blob: {patched_init['avb_footer'].get('vbmeta_blob_size')} bytes, "
+        f"SHA-256 {patched_init['avb_footer'].get('vbmeta_blob_sha256')}",
         "",
         f"Checks passed: {len(checks)}/{len(checks)}",
         "Device boot verified: NO",
