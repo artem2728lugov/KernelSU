@@ -1,0 +1,161 @@
+name: Build shiba parent control init_boot
+
+# One-off control packaging for Pixel 8 shiba, build BP4A.260205.001/14624666.
+# The only KernelSU revision used here is the direct parent of PR #3996,
+# 098be426479dcb58261375eea31f44457af74586.  This workflow does not build
+# the LKM, does not touch the kernel or its export table, and does not flash
+# anything.  It is deliberately not parameterised for other revisions.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shiba-parent-control-098be426
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PARENT_COMMIT: 098be426479dcb58261375eea31f44457af74586
+      PARENT_KSUD_VERSION: ksud 3.3.1-49-g098be426
+      PARENT_KSUD_SHA256: 7f064f07472690ff22e6a2eaad349d66d0673f4b5dc1ca34f34ea70ccbd6bf2a
+      PARENT_KSUINIT_SHA256: dc9379368be1c79517e79100239282dd631af190fb870fb4d7671fc228f481d8
+      PARENT_LKM_SHA256: 5626a6c4b617b5d759d845af1736d1731e8db99dbf1f235314687179e635e242
+      FACTORY_URL: https://dl.google.com/dl/android/aosp/shiba-bp4a.260205.001-factory-35b8480d.zip
+      FACTORY_ZIP_SHA256: 35b8480d70480bbef52e99837f18beb539a8894807d1b02696f206d035c70282
+      FACTORY_BOOT_SHA256: 36fcd54122933ec82727f5f7a59cf4bf0b34d0146e53c0f02449c6001cbc996b
+      FACTORY_INIT_BOOT_SHA256: 3a2906ef0339ee400c6cada0c9431f478acc66950457a83775e27d39c651be9f
+    steps:
+      - name: Checkout workflow branch
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lz4 unzip
+
+      - name: Download pinned parent inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p inputs
+          gh release download parent-098be426-control-inputs \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir inputs
+          ls -l inputs
+
+      - name: Verify parent inputs
+        run: |
+          set -euo pipefail
+          sha256sum -c - <<'EOF'
+          5626a6c4b617b5d759d845af1736d1731e8db99dbf1f235314687179e635e242  inputs/android14-6.1_kernelsu.ko
+          dc9379368be1c79517e79100239282dd631af190fb870fb4d7671fc228f481d8  inputs/ksuinit
+          7f064f07472690ff22e6a2eaad349d66d0673f4b5dc1ca34f34ea70ccbd6bf2a  inputs/ksud
+          EOF
+          chmod +x inputs/ksud
+          test "$(inputs/ksud --version)" = "$PARENT_KSUD_VERSION"
+          readelf -h inputs/ksud | grep -q 'X86-64'
+          readelf -h inputs/ksuinit | grep -q 'AArch64'
+          readelf -h inputs/android14-6.1_kernelsu.ko | grep -q 'AArch64'
+          strings inputs/android14-6.1_kernelsu.ko | grep -q 'vermagic=6.1.166-dirty SMP preempt mod_unload modversions aarch64'
+          strings inputs/android14-6.1_kernelsu.ko | grep -q 'scmversion=g098be426479d'
+          echo "parent inputs: OK"
+
+      - name: Download and verify the factory image
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o factory.zip "$FACTORY_URL"
+          echo "$FACTORY_ZIP_SHA256  factory.zip" | sha256sum -c -
+          INNER=$(unzip -Z1 factory.zip | grep '/image-shiba-bp4a.260205.001.zip$')
+          test -n "$INNER"
+          echo "inner image zip: $INNER"
+          unzip -p factory.zip "$INNER" > image.zip
+          unzip -o image.zip boot.img init_boot.img android-info.txt -d factory
+          sha256sum -c - <<EOF
+          $FACTORY_BOOT_SHA256  factory/boot.img
+          $FACTORY_INIT_BOOT_SHA256  factory/init_boot.img
+          EOF
+          rm -f factory.zip image.zip
+          ls -l factory
+
+      - name: Patch init_boot with the parent kernelsu.ko
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          inputs/ksud boot-patch \
+            --boot factory/init_boot.img \
+            --init inputs/ksuinit \
+            --kmi android14-6.1 \
+            --out out \
+            --out-name init_boot.img 2>&1 | tee build.log
+          cp factory/boot.img out/boot.img
+          cp factory/init_boot.img out/init_boot.factory.img
+          mkdir -p out/inputs
+          cp inputs/android14-6.1_kernelsu.ko out/inputs/
+          cp inputs/ksuinit out/inputs/ksuinit-aarch64
+          cp inputs/ksud out/inputs/ksud-x86_64-unknown-linux-musl
+          cp inputs/PROVENANCE.txt out/inputs/
+          cp build.log out/
+
+      - name: Verify the packaged image
+        run: |
+          set -euo pipefail
+          python3 .github/shiba-parent-control/verify.py \
+            --factory-boot factory/boot.img \
+            --factory-init-boot factory/init_boot.img \
+            --patched-init-boot out/init_boot.img \
+            --output-boot out/boot.img \
+            --lkm inputs/android14-6.1_kernelsu.ko \
+            --ksuinit inputs/ksuinit \
+            --ksud inputs/ksud \
+            --ksud-version "$(inputs/ksud --version)" \
+            --manifest out/manifest.json
+
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd out
+          find . -type f ! -name SHA256SUMS -print0 \
+            | sort -z \
+            | xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload control set
+        uses: actions/upload-artifact@v7
+        with:
+          name: shiba-parent-098be426-control-init_boot
+          path: out/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo '## shiba parent control init_boot'
+            echo ''
+            echo 'Static packaging only. The image was not flashed or booted.'
+            echo ''
+            if [ -f out/verification.txt ]; then
+              echo '### Verification'
+              echo '```'
+              cat out/verification.txt
+              echo '```'
+            fi
+            if [ -f out/SHA256SUMS ]; then
+              echo ''
+              echo '### SHA256SUMS'
+              echo '```'
+              cat out/SHA256SUMS
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
